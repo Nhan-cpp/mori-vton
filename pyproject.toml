@@ -1,0 +1,17 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mori-vton"
+version = "0.1.0"
+description = "MORI Virtual Try-On pipeline, evaluation, and LoRA training toolkit for FASHN VTON 1.5"
+requires-python = ">=3.11"
+dependencies = [
+    "numpy>=1.26,<2",
+    "Pillow>=10",
+    "PyYAML>=6.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["src"]

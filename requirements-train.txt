@@ -1,0 +1,14 @@
+# Môi trường huấn luyện LoRA & đánh giá trên GPU CUDA (BF16).
+# PyTorch bản CUDA được cài bởi scripts/setup_gpu.sh trước khi cài file này.
+accelerate>=1.0
+peft>=0.13
+safetensors>=0.4.5
+PyYAML>=6.0
+tqdm>=4.66
+torchmetrics[image]>=1.7,<2
+torch-fidelity>=0.3
+lpips>=0.1.4
+Pillow>=10
+numpy>=1.26,<2
+opencv-python>=4.9
+einops>=0.6.0

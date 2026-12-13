@@ -1,0 +1,255 @@
+diff --git a/pyproject.toml b/pyproject.toml
+index 8033867..b0d9655 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
+ 
+ [project]
+ name = "fashn-vton"
+-version = "1.5.0"
++version = "1.5.0+mori.1"
+ description = "FASHN VTON v1.5"
+ license = {text = "Apache-2.0"}
+ authors = [
+@@ -37,10 +37,10 @@ dependencies = [
+     "einops>=0.6.0",
+     "onnxruntime-gpu>=1.14.0",
+     "matplotlib>=3.5.0",
+-    "fashn-human-parser>=0.1.1",
+ ]
+ 
+ [project.optional-dependencies]
++human-parser = ["fashn-human-parser>=0.1.1"]
+ dev = [
+     "pytest>=7.0.0",
+     "black>=23.0.0",
+diff --git a/scripts/download_weights.py b/scripts/download_weights.py
+index 4acf26a..b29a0b9 100644
+--- a/scripts/download_weights.py
++++ b/scripts/download_weights.py
+@@ -8,7 +8,7 @@ Usage:
+ This will download:
+     - TryOnModel weights (model.safetensors) from HuggingFace
+     - DWPose ONNX models (yolox_l.onnx, dw-ll_ucoco_384.onnx)
+-    - FashnHumanParser weights (auto-cached by HuggingFace)
++    - FashnHumanParser weights unless --skip-human-parser is set
+ """
+ 
+ import argparse
+@@ -78,6 +78,7 @@ After downloading, use the pipeline:
+         required=True,
+         help="Directory to save model weights",
+     )
++    parser.add_argument("--skip-human-parser", action="store_true", help="Download only VTON and DWPose weights")
+     args = parser.parse_args()
+ 
+     weights_dir = os.path.abspath(args.weights_dir)
+@@ -90,7 +91,8 @@ After downloading, use the pipeline:
+     print()
+     download_dwpose_models(weights_dir)
+     print()
+-    download_human_parser()
++    if not args.skip_human_parser:
++        download_human_parser()
+ 
+     print(f"""
+ Download complete!
+diff --git a/src/fashn_vton/__init__.py b/src/fashn_vton/__init__.py
+index a3204a1..a3a5c46 100644
+--- a/src/fashn_vton/__init__.py
++++ b/src/fashn_vton/__init__.py
+@@ -1,6 +1,6 @@
+ """FASHN VTON v1.5"""
+ 
+-__version__ = "1.5.0"
++__version__ = "1.5.0+mori.1"
+ 
+ from .pipeline import PipelineOutput, TryOnPipeline
+ from .tryon_mmdit import TryOnModel
+diff --git a/src/fashn_vton/pipeline.py b/src/fashn_vton/pipeline.py
+index 16f69ba..4502e6a 100644
+--- a/src/fashn_vton/pipeline.py
++++ b/src/fashn_vton/pipeline.py
+@@ -1,5 +1,7 @@
+ """TryOn Pipeline."""
+ 
++# MORI modification: only load the optional human parser for requested masks.
++
+ import logging
+ import os
+ from dataclasses import dataclass
+@@ -8,19 +10,11 @@ from typing import List, Literal, Optional
+ import cv2
+ import numpy as np
+ import torch
+-from fashn_human_parser import CATEGORY_TO_BODY_COVERAGE, FashnHumanParser
+ from PIL import Image
+ from tqdm.auto import tqdm
+ 
+ from .dwpose import DWposeDetector, draw_pose
+-from .preprocessing import (
+-    BODY_COVERAGE_TO_FASHN_LABELS,
+-    FASHN_LABELS_TO_IDS,
+-    AspectPreserveResize,
+-    ResizePad,
+-    create_clothing_agnostic_image,
+-    create_garment_image,
+-)
++from .preprocessing import AspectPreserveResize, ResizePad
+ from .tryon_mmdit import TryOnModel
+ from .utils import (
+     get_dummy_dw_keypoints,
+@@ -48,6 +42,7 @@ class TryOnPipeline:
+         weights_dir: Directory containing model weights (model.safetensors, dwpose/)
+         device: Device to run on ('cuda', 'cpu', or None for auto-detect)
+         logger: Optional logger instance
++        allow_human_parser: If False, accept only segmentation-free flat-lay requests.
+ 
+     Example:
+         pipeline = TryOnPipeline(weights_dir="./weights")
+@@ -61,6 +56,8 @@ class TryOnPipeline:
+         weights_dir: str,
+         device: Optional[str] = None,
+         logger: Optional[logging.Logger] = None,
++        *,
++        allow_human_parser: bool = True,
+     ):
+         self.weights_dir = os.path.abspath(weights_dir)
+         self.logger = logger or setup_logger("TryOnPipeline", level=logging.INFO)
+@@ -81,7 +78,8 @@ class TryOnPipeline:
+         # Load models
+         self._setup_tryon_model()
+         self._setup_pose_model()
+-        self._setup_hp_model()
++        self.allow_human_parser = allow_human_parser
++        self.hp_model = None
+ 
+         # Setup transforms (derived from model input shape)
+         h, w = self.tryon_model.input_shape
+@@ -134,6 +132,8 @@ class TryOnPipeline:
+         self.logger.info("DWPose loaded")
+ 
+     def _setup_hp_model(self):
+         """Load human parsing model."""
++        from fashn_human_parser import FashnHumanParser
++
+         self.logger.info("Loading FashnHumanParser")
+ 
+@@ -238,6 +238,29 @@ class TryOnPipeline:
+         Returns:
+             PipelineOutput with `images` list containing generated PIL Images.
+         """
++        mask_person = not segmentation_free
++        mask_garment = garment_photo_type != "flat-lay"
++        if mask_person or mask_garment:
++            if not self.allow_human_parser:
++                raise ValueError("Parser-free mode requires segmentation_free=True and flat-lay garments.")
++            try:
++                from fashn_human_parser import CATEGORY_TO_BODY_COVERAGE
++            except ModuleNotFoundError as exc:
++                if exc.name != "fashn_human_parser":
++                    raise
++                raise RuntimeError("Masking requires the optional research extra fashn-vton[human-parser].") from exc
++            from .preprocessing import (
++                BODY_COVERAGE_TO_FASHN_LABELS,
++                FASHN_LABELS_TO_IDS,
++                create_clothing_agnostic_image,
++                create_garment_image,
++            )
++
++            if self.hp_model is None:
++                self._setup_hp_model()
++            body_coverage = CATEGORY_TO_BODY_COVERAGE[category]
++            labels = [FASHN_LABELS_TO_IDS[label] for label in BODY_COVERAGE_TO_FASHN_LABELS[body_coverage]]
++
+         # Set seed
+         torch.manual_seed(seed)
+         if self.device.type == "cuda":
+@@ -262,31 +285,22 @@ class TryOnPipeline:
+         person_pose_img = draw_pose(person_pose, person_image_np.shape[0], person_image_np.shape[1], grayscale=True)
+         garment_pose_img = draw_pose(garment_pose, garment_image_np.shape[0], garment_image_np.shape[1], grayscale=True)
+ 
+-        # Human parsing
+-        person_seg_pred = self.hp_model.predict(person_image_np)
+-        garment_seg_pred = self.hp_model.predict(garment_image_np)
+-
+-        # Get labels to segment based on category
+-        body_coverage = CATEGORY_TO_BODY_COVERAGE.get(category)
+-        labels_to_segment = BODY_COVERAGE_TO_FASHN_LABELS.get(body_coverage)
+-        labels_to_segment_indices = [FASHN_LABELS_TO_IDS[label] for label in labels_to_segment]
+-
+-        # Create clothing-agnostic and garment images
+-        ca_image = create_clothing_agnostic_image(
+-            img_np=person_image_np.copy(),
+-            seg_pred=person_seg_pred.copy(),
+-            labels_to_segment_indices=labels_to_segment_indices.copy(),
+-            body_coverage=body_coverage,
+-            disable_masking=segmentation_free,
+-            logger=self.logger,
+-        )
+-
+-        garment_image_processed = create_garment_image(
+-            img_np=garment_image_np,
+-            seg_pred=garment_seg_pred,
+-            labels_to_segment_indices=labels_to_segment_indices.copy(),
+-            disable_masking=garment_photo_type == "flat-lay",
+-        )
++        ca_image = person_image_np
++        garment_image_processed = garment_image_np
++        if mask_person:
++            ca_image = create_clothing_agnostic_image(
++                img_np=person_image_np.copy(),
++                seg_pred=self.hp_model.predict(person_image_np).copy(),
++                labels_to_segment_indices=labels.copy(),
++                body_coverage=body_coverage,
++                logger=self.logger,
++            )
++        if mask_garment:
++            garment_image_processed = create_garment_image(
++                img_np=garment_image_np,
++                seg_pred=self.hp_model.predict(garment_image_np),
++                labels_to_segment_indices=labels,
++            )
+ 
+         # Resize/pad for model input
+         ca_image = self.resize_pad_fn(ca_image, mem_padding=True)
+diff --git a/src/fashn_vton/preprocessing/__init__.py b/src/fashn_vton/preprocessing/__init__.py
+index 635d4ec..957146d 100644
+--- a/src/fashn_vton/preprocessing/__init__.py
++++ b/src/fashn_vton/preprocessing/__init__.py
+@@ -1,22 +1,27 @@
+ """Preprocessing utilities."""
+ 
+-from .agnostic import (
+-                       BODY_COVERAGE_TO_FASHN_LABELS,
+-                       FASHN_LABELS_TO_IDS,
+-                       create_clothing_agnostic_image,
+-                       create_garment_image,
+-)
+ from .transforms import AspectPreserveResize, PadToShape, ResizePad
+ 
+-__all__ = [
++_MASK_EXPORTS = [
+     # Clothing-agnostic creation
+     "create_clothing_agnostic_image",
+     "create_garment_image",
+     # Constants
+     "FASHN_LABELS_TO_IDS",
+     "BODY_COVERAGE_TO_FASHN_LABELS",
+-    # Transforms
++]
++
++__all__ = [
++    *_MASK_EXPORTS,
+     "AspectPreserveResize",
+     "ResizePad",
+     "PadToShape",
+ ]
++
++
++def __getattr__(name):
++    if name in _MASK_EXPORTS:
++        from . import agnostic
++
++        return getattr(agnostic, name)
++    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

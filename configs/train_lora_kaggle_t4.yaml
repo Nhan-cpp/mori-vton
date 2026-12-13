@@ -1,0 +1,67 @@
+# Cấu hình huấn luyện LoRA Rectified Flow trên Kaggle GPU T4 x2 (FP32 / mixed_precision="no").
+# Lưu ý phần cứng:
+# - Tesla T4 (sm_75) KHÔNG hỗ trợ BF16 phần cứng, còn FP16 bị chặn do LayerNorm(eps=1e-6) dễ nổ NaN.
+# - Chạy FP32 với gradient_checkpointing=true và batch_size=2 (~7.5-8.5 GB VRAM/card; đã đo batch_size=1 = 5.76 GB).
+# - Chạy DDP 2 GPU (--multi_gpu --num_processes=2): effective batch = 2 × 4 × 2 = 16.
+# - Lưu trọng số & pose cache ở /kaggle/tmp; chỉ lưu checkpoint LoRA & ảnh val ở /kaggle/working.
+
+paths:
+  weights_dir: "/kaggle/tmp/mori-weights"
+  train_manifest: "/kaggle/working/data/splits/train.csv"
+  val_manifest: "/kaggle/working/data/splits/val.csv"
+  pose_cache_dir: "/kaggle/tmp/pose_cache"
+  output_dir: "/kaggle/working/outputs/lora-viton-t4"
+
+data:
+  segmentation_free: true
+  allow_paired_debug: false       # Giữ false để chặn Identity-Copy (bắt buộc dùng pseudo-triplet)
+  horizontal_flip: false          # Giữ false để bảo vệ mã hóa xám trái/phải của DWPose & logo áo
+  allowed_qa_statuses:            # Cho phép cả "pending" để chạy thử nghiệm VITON-HD trực tiếp trên Kaggle
+    - "approved"
+    - "pending"
+  num_workers: 2
+  pin_memory: true
+
+lora:
+  rank: 16
+  alpha: 16.0
+  dropout: 0.0
+  train_patch_mixer: false
+  gradient_checkpointing: true
+  cache_rope_pe: true
+  backend: "auto"
+
+rectified_flow:
+  time_shift_mu: 1.5
+  timestep_sampling: "logit_normal_shifted"
+  logit_mean: 0.0
+  logit_std: 1.0
+  cfg_drop_prob: 0.1
+
+training:
+  seed: 42
+  mixed_precision: "no"           # FP32 bắt buộc cho T4 (sm_75 không có BF16, cấm FP16)
+  batch_size: 2                   # Tận dụng ~9.5 GB VRAM dư trên T4 (đã đo bs=1 chỉ dùng 5.76 / 15.36 GB)
+  gradient_accumulation_steps: 4  # Trên T4 x2 DDP -> giữ nguyên effective batch = 2 × 4 × 2 = 16
+  max_train_steps: 300            # Mặc định an toàn cho phiên chạy đầu trên T4 x2; dùng --resume-from-checkpoint để chạy tiếp
+  learning_rate: 1.0e-4
+  weight_decay: 0.01
+  betas: [0.9, 0.999]
+  eps: 1.0e-8
+  lr_scheduler: "cosine"
+  warmup_steps: 50
+  max_grad_norm: 1.0
+  ema_decay: 0.999
+  log_every_steps: 10
+
+checkpointing:
+  save_every_steps: 100           # Lưu thường xuyên để tránh mất tiến trình khi hết phiên Kaggle
+  keep_last_n: 3
+
+validation:
+  val_every_steps: 100
+  max_val_samples: 2              # Giữ nhỏ trên T4 FP32 để rút ngắn thời gian validation
+  num_timesteps: 20
+  guidance_scale: 1.5
+  skip_cfg_last_n_steps: 1
+  seed: 42

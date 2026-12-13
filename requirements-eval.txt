@@ -1,0 +1,8 @@
+# Phụ thuộc đo chỉ số đánh giá (tương thích cả môi trường CPU và CUDA).
+# Cài PyTorch bản CPU hoặc CUDA riêng trước khi cài file này (xem requirements-cpu.txt hoặc scripts/setup_gpu.sh).
+torch>=2.5
+torchvision>=0.20
+torchmetrics[image]>=1.7,<2
+torch-fidelity>=0.3
+numpy>=1.26,<2
+Pillow>=10

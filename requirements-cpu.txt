@@ -1,0 +1,9 @@
+# Môi trường CPU cục bộ (Windows/Linux x86-64, không GPU NVIDIA).
+--extra-index-url https://download.pytorch.org/whl/cpu
+torch==2.7.1+cpu
+torchvision==0.22.1+cpu
+torchmetrics[image]>=1.7,<2
+torch-fidelity>=0.3
+numpy>=1.26,<2
+Pillow>=10
+PyYAML>=6.0

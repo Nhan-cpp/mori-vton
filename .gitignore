@@ -1,0 +1,25 @@
+# Ảnh riêng của MORI, trọng số và kết quả chạy không commit
+data/*
+!data/pairs.example.csv
+!data/mau/
+outputs/
+dist/
+build/
+weights/
+.venv/
+.pytest_cache/
+__pycache__/
+*.py[cod]
+*.egg-info/
+/.parallel-ai-console/
+
+# Cấu hình máy cục bộ & tệp nhị phân lớn / bí mật
+config.json
+.env
+*.log
+*.safetensors
+*.onnx
+*.task
+*.exe
+*.dll
+*.zip
