@@ -28,7 +28,7 @@ Hệ thống thử đồ ảo (Virtual Try-On) thương mại-an toàn cho **MOR
 | `patches/fashn-vton-parser-free.patch` | Bản vá tách bỏ `fashn-human-parser` cho chế độ `flat-lay` an toàn thương mại |
 | `configs/` | Cấu hình huấn luyện LoRA (`train_lora.yaml` cho BF16, `train_lora_kaggle_t4.yaml` cho T4 x2 FP32) |
 | `tests/` | Bộ kiểm thử tự động (92 unit test bao phủ data, LoRA, metrics, demo app và 3D live try-on) |
-| `docs/` | Tài liệu nghiên cứu, kế hoạch phát triển và đánh giá giấy phép |
+| `docs/` | Tài liệu nghiên cứu, kế hoạch phát triển, đánh giá giấy phép và [nhật ký làm việc & bàn giao](docs/nhat-ky-lam-viec.md) |
 
 ---
 
