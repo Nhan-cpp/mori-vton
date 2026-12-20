@@ -14,7 +14,7 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from ..demo_engine import get_app_root
+from ..app_paths import get_app_root
 
 POSE_MODEL_FILENAME = "pose_landmarker_lite.task"
 POSE_MODEL_URL = (
@@ -33,6 +33,9 @@ BLAZEPOSE_INDICES: dict[str, int] = {
     "right_elbow": 14,
     "left_wrist": 15,
     "right_wrist": 16,
+    # đầu ngón trỏ: hướng và chiều dài bàn tay cho bộ che khuất tay (V2)
+    "left_index": 19,
+    "right_index": 20,
     "left_hip": 23,
     "right_hip": 24,
     "left_knee": 25,

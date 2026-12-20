@@ -12,7 +12,7 @@ Pipeline render 3 pass siêu nhanh trên RTX 3060 (~1.5 - 3.0 ms/frame ở 1280�
 from __future__ import annotations
 
 import time
-from typing import Any
+from typing import Any, Callable
 
 import cv2
 import numpy as np
@@ -136,6 +136,77 @@ void main() {
     fragColor = u_color;
 }
 """
+
+
+def composite_layer(
+    frame_bgr: np.ndarray,
+    roi: tuple[int, int, int, int],
+    rgba: np.ndarray,
+    *,
+    soften: bool = True,
+    sigma: float = 0.6,
+    premultiplied: bool = True,
+    carve: Callable[[np.ndarray], np.ndarray] | None = None,
+    fade: float = 1.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Alpha-composite an RGBA garment layer (ROI-local, straight alpha) onto a copy of `frame_bgr`.
+
+    Làm mềm biên 1 px bằng alpha nhân trước (premultiplied): màu biên không bị kéo về đen như khi chỉ
+    làm mờ alpha (cách của V1, giữ lại khi `premultiplied=False`). `carve` nhận alpha float [0,1] của
+    ROI và trả alpha đã khoét (che khuất tay). Returns `(out_bgr, alpha_roi float32)`.
+    """
+    color_bgr = cv2.cvtColor(np.ascontiguousarray(rgba), cv2.COLOR_RGBA2BGR)
+    alpha8 = np.ascontiguousarray(rgba[:, :, 3])
+    return composite_bgr_alpha(
+        frame_bgr, roi, color_bgr, alpha8, soften=soften, sigma=sigma, premultiplied=premultiplied, carve=carve, fade=fade
+    )
+
+
+def composite_bgr_alpha(
+    frame_bgr: np.ndarray,
+    roi: tuple[int, int, int, int],
+    color_bgr: np.ndarray,
+    alpha8: np.ndarray,
+    *,
+    soften: bool = True,
+    sigma: float = 0.6,
+    premultiplied: bool = True,
+    carve: Callable[[np.ndarray], np.ndarray] | None = None,
+    fade: float = 1.0,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Same as `composite_layer` for a BGR color layer + uint8 alpha (all saturating uint8 OpenCV ops).
+
+    Ghép theo công thức premultiplied `out = C*a + bg*(1-a)` tính bằng phép nhân có làm tròn của OpenCV:
+    pixel có alpha 0 giữ nguyên ảnh camera, pixel alpha 1 lấy đúng màu áo. `carve` nhận và trả mặt nạ
+    giữ lại uint8 (255 = giữ) của ROI.
+    """
+    x0, y0, x1, y1 = roi
+
+    def _rep3(m: np.ndarray) -> np.ndarray:
+        return cv2.merge([m, m, m])
+
+    if soften:
+        alpha_s = cv2.GaussianBlur(alpha8, (3, 3), sigmaX=sigma)
+        if premultiplied:
+            pre = cv2.GaussianBlur(cv2.multiply(color_bgr, _rep3(alpha8), scale=1.0 / 255.0), (3, 3), sigmaX=sigma)
+        else:
+            pre = cv2.multiply(color_bgr, _rep3(alpha_s), scale=1.0 / 255.0)
+    else:
+        alpha_s = alpha8
+        pre = cv2.multiply(color_bgr, _rep3(alpha8), scale=1.0 / 255.0)
+    if carve is not None:
+        keep = carve(np.full(alpha_s.shape, 255, dtype=np.uint8))
+        alpha_s = cv2.multiply(alpha_s, keep, scale=1.0 / 255.0)
+        pre = cv2.multiply(pre, _rep3(keep), scale=1.0 / 255.0)
+    if fade < 1.0:
+        f = float(max(0.0, fade))
+        alpha_s = cv2.convertScaleAbs(alpha_s, alpha=f)
+        pre = cv2.convertScaleAbs(pre, alpha=f)
+    out = frame_bgr.copy()
+    bg = out[y0:y1, x0:x1]
+    inv = cv2.subtract(np.full(alpha_s.shape, 255, dtype=np.uint8), alpha_s)
+    out[y0:y1, x0:x1] = cv2.add(pre, cv2.multiply(bg, _rep3(inv), scale=1.0 / 255.0))
+    return out, alpha_s.astype(np.float32) * (1.0 / 255.0)
 
 
 def _estimate_scene_lighting(
@@ -329,11 +400,34 @@ class ModernGLGarmentRenderer:
         rig: BodyRig3D,
         adjustments: Live3DAdjustments | None = None,
     ) -> tuple[np.ndarray, float, bool]:
-        """Skin the 3D garment, render on RTX 3060 via ModernGL, and composite onto `frame_bgr`.
+        """Skin the 3D garment, render on the GPU via ModernGL, and composite onto `frame_bgr`.
 
         Returns `(composited_bgr, render_ms, applied)`.
         """
         t0 = time.perf_counter()
+        adj = adjustments or Live3DAdjustments()
+        layer = self.render_layer(frame_bgr, garment, rig, adj)
+        if layer is None:
+            return frame_bgr, (time.perf_counter() - t0) * 1000.0, False
+        roi, rgba = layer
+        out, _alpha = composite_layer(frame_bgr, roi, rgba, soften=not adj.show_wireframe)
+        return out, (time.perf_counter() - t0) * 1000.0, True
+
+    def render_layer(
+        self,
+        frame_bgr: np.ndarray,
+        garment: PreparedGarment3D,
+        rig: BodyRig3D,
+        adjustments: Live3DAdjustments | None = None,
+        *,
+        scene_gain: float | None = None,
+        scene_tint: tuple[float, float, float] | None = None,
+    ) -> tuple[tuple[int, int, int, int], np.ndarray] | None:
+        """Render the garment layer only. Returns `((x0, y0, x1, y1), rgba_roi uint8)` or None.
+
+        `scene_gain`/`scene_tint` cho phép pipeline truyền ánh sáng đã lọc theo thời gian; bỏ trống thì
+        ước lượng ngay trên khung như V1 (khi bật `enable_lighting_match`).
+        """
         adj = adjustments or Live3DAdjustments()
         fh, fw = frame_bgr.shape[:2]
 
@@ -347,7 +441,7 @@ class ModernGLGarmentRenderer:
         roi_y1 = min(fh, int(np.ceil(world_verts[:, 1].max())) + 7)
         rw, rh = roi_x1 - roi_x0, roi_y1 - roi_y0
         if rw < 8 or rh < 8:
-            return frame_bgr, (time.perf_counter() - t0) * 1000.0, False
+            return None
 
         # 2. Khởi tạo GPU context / FBO / Texture & đẩy buffer đỉnh
         self._ensure_context()
@@ -366,12 +460,12 @@ class ModernGLGarmentRenderer:
         self._upload_occluder_buffers(occ_verts, occ_indices)
 
         # Ước lượng ánh sáng môi trường nhẹ
-        if adj.enable_lighting_match:
+        if not adj.enable_lighting_match:
+            scene_gain, scene_tint = 1.0, (1.0, 1.0, 1.0)
+        elif scene_gain is None or scene_tint is None:
             scene_gain, scene_tint = _estimate_scene_lighting(
                 frame_bgr, roi_x0, roi_y0, roi_x1, roi_y1, garment.mean_luminance
             )
-        else:
-            scene_gain, scene_tint = 1.0, (1.0, 1.0, 1.0)
         dark_boost = float(np.clip((90.0 - garment.mean_luminance) / 70.0, 0.0, 1.0))
 
         # 3. Render 3 pass trên GPU với Hardware Z-Buffer
@@ -426,23 +520,9 @@ class ModernGLGarmentRenderer:
         raw_bytes = self._fbo.read(viewport=(roi_x0, gl_y0, rw, rh), components=4)
         roi_rgba = np.frombuffer(raw_bytes, dtype=np.uint8).reshape((rh, rw, 4))[::-1]
 
-        alpha_u8 = roi_rgba[:, :, 3]
-        if int(alpha_u8.max()) < 10:
-            return frame_bgr, (time.perf_counter() - t0) * 1000.0, False
-
-        # Làm mềm biên 1 px để mép áo 3D hòa mượt vào camera (giữ nét sắc nếu đang bật Debug Wireframe)
-        alpha_soft = alpha_u8 if adj.show_wireframe else cv2.GaussianBlur(alpha_u8, (3, 3), sigmaX=0.6)
-        alpha_f = (alpha_soft.astype(np.float32) / 255.0)[:, :, None]
-
-        # Chuyển RGB -> BGR chỉ trong ROI nhỏ rồi alpha-composite
-        cloth_bgr = roi_rgba[:, :, 2::-1].astype(np.float32)
-        out = frame_bgr.copy()
-        bg_roi = out[roi_y0:roi_y1, roi_x0:roi_x1].astype(np.float32)
-        blended = cloth_bgr * alpha_f + bg_roi * (1.0 - alpha_f)
-        out[roi_y0:roi_y1, roi_x0:roi_x1] = np.clip(blended, 0.0, 255.0).astype(np.uint8)
-
-        elapsed_ms = (time.perf_counter() - t0) * 1000.0
-        return out, elapsed_ms, True
+        if int(roi_rgba[:, :, 3].max()) < 10:
+            return None
+        return (roi_x0, roi_y0, roi_x1, roi_y1), roi_rgba
 
     def close(self) -> None:
         for attr in (

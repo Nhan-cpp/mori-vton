@@ -325,8 +325,74 @@ def warp_and_blend_garment(
     Returns `(composited_bgr, warp_ms, applied)`.
     """
     t0 = time.perf_counter()
-    if not pose.detected:
+    adj = adjustments or LiveAdjustments()
+    layer = warp_garment_layer(frame_bgr, garment, pose, adj)
+    if layer is None:
         return frame_bgr, (time.perf_counter() - t0) * 1000.0, False
+    (roi_x0, roi_y0, roi_x1, roi_y1), cloth_bgr, alpha_u8 = layer
+
+    # Làm mượt viền ngoài 1 lần trên toàn bộ áo sau khi ghép tam giác
+    alpha_soft = cv2.GaussianBlur(alpha_u8, (3, 3), sigmaX=0.7)
+    alpha_f = (alpha_soft.astype(np.float32) / 255.0)[:, :, None]
+
+    out = frame_bgr.copy()
+    frame_roi = out[roi_y0:roi_y1, roi_x0:roi_x1]
+    blended = cloth_bgr.astype(np.float32) * alpha_f + frame_roi.astype(np.float32) * (1.0 - alpha_f)
+    out[roi_y0:roi_y1, roi_x0:roi_x1] = np.clip(blended, 0.0, 255.0).astype(np.uint8)
+    return out, (time.perf_counter() - t0) * 1000.0, True
+
+
+def body_anchors_2d(garment: PreparedGarment, pose: PoseFrame) -> dict[str, tuple[float, float]]:
+    """Body landmarks the 2D warper uses to place the garment (image px), for LiveBench/telemetry."""
+    lms, confs = pose.landmarks, pose.confidences
+    out: dict[str, tuple[float, float]] = {}
+    if garment.category == "bottoms":
+        hip_l, hip_r, _ = _pair_lr(lms, confs, "left_hip", "right_hip", min_conf=0.28)
+        if hip_l is not None and hip_r is not None:
+            hm = 0.5 * (hip_l + hip_r)
+            out["hip_c"] = (float(hm[0]), float(hm[1]))
+        kn_l, kn_r, _ = _pair_lr(lms, confs, "left_knee", "right_knee", min_conf=0.25)
+        if kn_l is not None and kn_r is not None:
+            km = 0.5 * (kn_l + kn_r)
+            out["knee_c"] = (float(km[0]), float(km[1]))
+        return out
+    sh_l, sh_r, _ = _pair_lr(lms, confs, "left_shoulder", "right_shoulder", min_conf=0.28)
+    if sh_l is None or sh_r is None:
+        return out
+    out["sh_l"] = (float(sh_l[0]), float(sh_l[1]))
+    out["sh_r"] = (float(sh_r[0]), float(sh_r[1]))
+    sh_mid = 0.5 * (sh_l + sh_r)
+    sh_vec = sh_r - sh_l
+    sh_dist = float(np.linalg.norm(sh_vec))
+    if sh_dist < 1e-3:
+        return out
+    u_right = sh_vec / sh_dist
+    u_down = np.array([-u_right[1], u_right[0]], dtype=np.float32)
+    if u_down[1] < 0.0:
+        u_down = -u_down
+    hip_l_raw, hip_r_raw, _ = _pair_lr(lms, confs, "left_hip", "right_hip", min_conf=0.25)
+    if hip_l_raw is not None and hip_r_raw is not None:
+        hm = 0.5 * (hip_l_raw + hip_r_raw)
+        if float(np.linalg.norm(hm - sh_mid)) > sh_dist * 0.55:
+            out["hip_c"] = (float(hm[0]), float(hm[1]))
+            return out
+    hc = sh_mid + u_down * (sh_dist * 1.38)
+    out["hip_c"] = (float(hc[0]), float(hc[1]))
+    return out
+
+
+def warp_garment_layer(
+    frame_bgr: np.ndarray,
+    garment: PreparedGarment,
+    pose: PoseFrame,
+    adjustments: LiveAdjustments | None = None,
+) -> tuple[tuple[int, int, int, int], np.ndarray, np.ndarray] | None:
+    """Warp the garment into an ROI layer. Returns `((x0, y0, x1, y1), cloth_bgr uint8, alpha uint8)`.
+
+    Màu đã qua cân sáng nhẹ (nếu bật); alpha là alpha thô trước khi làm mềm biên.
+    """
+    if not pose.detected:
+        return None
 
     adj = adjustments or LiveAdjustments()
     if garment.category == "bottoms":
@@ -335,7 +401,7 @@ def warp_and_blend_garment(
         dst_pts = _compute_top_target_vertices(garment, pose, adj)
 
     if dst_pts is None:
-        return frame_bgr, (time.perf_counter() - t0) * 1000.0, False
+        return None
 
     fh, fw = frame_bgr.shape[:2]
     all_dst = np.array(list(dst_pts.values()), dtype=np.float32)
@@ -347,7 +413,7 @@ def warp_and_blend_garment(
     roi_w = roi_x1 - roi_x0
     roi_h = roi_y1 - roi_y0
     if roi_w < 8 or roi_h < 8:
-        return frame_bgr, (time.perf_counter() - t0) * 1000.0, False
+        return None
 
     # Dùng bộ đệm BGRA đã chuyển sẵn trong PreparedGarment (0 ms copy thừa mỗi frame)
     src_bgra = garment.bgra
@@ -419,18 +485,10 @@ def warp_and_blend_garment(
 
     alpha_u8 = roi_bgra[:, :, 3]
     if int(alpha_u8.max()) < 10:
-        return frame_bgr, (time.perf_counter() - t0) * 1000.0, False
+        return None
 
-    # Làm mượt viền ngoài 1 lần trên toàn bộ áo sau khi ghép tam giác
-    alpha_soft = cv2.GaussianBlur(alpha_u8, (3, 3), sigmaX=0.7)
-    alpha_f = (alpha_soft.astype(np.float32) / 255.0)[:, :, None]
-
-    out = frame_bgr.copy()
-    frame_roi = out[roi_y0:roi_y1, roi_x0:roi_x1]
     cloth_bgr = roi_bgra[:, :, :3]
     if adj.enable_lighting_match:
+        frame_roi = frame_bgr[roi_y0:roi_y1, roi_x0:roi_x1]
         cloth_bgr = _apply_photometric_harmony(cloth_bgr, alpha_u8, frame_roi, garment.mean_luminance)
-
-    blended = cloth_bgr.astype(np.float32) * alpha_f + frame_roi.astype(np.float32) * (1.0 - alpha_f)
-    out[roi_y0:roi_y1, roi_x0:roi_x1] = np.clip(blended, 0.0, 255.0).astype(np.uint8)
-    return out, (time.perf_counter() - t0) * 1000.0, True
+    return (roi_x0, roi_y0, roi_x1, roi_y1), np.ascontiguousarray(cloth_bgr), np.ascontiguousarray(alpha_u8)

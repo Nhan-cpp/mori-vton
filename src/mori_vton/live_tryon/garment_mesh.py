@@ -69,6 +69,44 @@ class BodyRig3D:
     hips_estimated: bool
     neck_axis_right: np.ndarray | None = None
     neck_axis_fwd: np.ndarray | None = None
+    # Mốc cơ thể mà rig dùng để đặt áo (px ảnh): vai trái/phải theo ảnh, giữa hông (đo LiveBench)
+    anchors: dict[str, tuple[float, float]] | None = None
+    shoulder_width_px: float = 0.0  # chiều rộng vai thật (đã bù yaw), đơn vị cỡ người
+
+
+@dataclass
+class BodyProportionMemory:
+    """Per-user torso proportions learned while the hips are clearly visible (V2).
+
+    Khi người dùng lùi xa thấy hông, ghi lại tỉ lệ (vai->hông)/vai và hông/vai bằng EMA; khi ngồi sát
+    webcam mất hông thì ngoại suy theo tỉ lệ của chính người đó thay cho hằng số 1.44/0.86.
+    """
+
+    torso_ratio: float | None = None
+    hip_ratio: float | None = None
+    samples: int = 0
+    rate: float = 0.08
+    min_samples: int = 6
+
+    def reset(self) -> None:
+        self.torso_ratio = None
+        self.hip_ratio = None
+        self.samples = 0
+
+    @property
+    def ready(self) -> bool:
+        return self.samples >= self.min_samples and self.torso_ratio is not None
+
+    def observe(self, torso_ratio: float, hip_ratio: float) -> None:
+        if not (0.95 <= torso_ratio <= 1.90) or not (0.45 <= hip_ratio <= 1.20):
+            return
+        if self.torso_ratio is None or self.hip_ratio is None:
+            self.torso_ratio, self.hip_ratio = torso_ratio, hip_ratio
+        else:
+            a = max(self.rate, 1.0 / (self.samples + 1))
+            self.torso_ratio += a * (torso_ratio - self.torso_ratio)
+            self.hip_ratio += a * (hip_ratio - self.hip_ratio)
+        self.samples += 1
 
 
 def _normalize(v: np.ndarray, fallback: np.ndarray) -> np.ndarray:
@@ -447,8 +485,16 @@ def estimate_body_rig_3d(
     *,
     category: str = "tops",
     adjustments: Live3DAdjustments | None = None,
+    memory: BodyProportionMemory | None = None,
+    arm_depth_scale: float = 0.20,
+    arm_depth_relative: bool = False,
 ) -> BodyRig3D | None:
-    """Compute 6-bone 3D skinning rig with yaw/pitch/roll and close-up hip extrapolation."""
+    """Compute 6-bone 3D skinning rig with yaw/pitch/roll and close-up hip extrapolation.
+
+    Mặc định giữ đúng hành vi V1. V2 truyền `memory` (tỉ lệ thân của chính người dùng khi mất hông),
+    `arm_depth_scale=1.0` và `arm_depth_relative=True` (độ sâu tay so với vai, đúng thang MediaPipe) để
+    tay áo nằm trước thân áo khi tay đưa ra trước ngực.
+    """
     if not pose.detected:
         return None
     adj = adjustments or Live3DAdjustments()
@@ -508,24 +554,32 @@ def estimate_body_rig_3d(
     )
     hips_estimated = not hips_visible
 
+    use_mem = memory is not None and memory.ready
+    est_torso = (memory.torso_ratio if use_mem else 1.44) * sh_dist_true  # type: ignore[union-attr, operator]
+    est_hip = (memory.hip_ratio if use_mem else 0.86) * sh_dist_true  # type: ignore[union-attr, operator]
+    # Hông "đoán non" sát mép dưới khi cận cảnh: thân ngắn bất thường so với vai (hoặc so với tỉ lệ đã học)
+    short_torso_thr = (0.80 * memory.torso_ratio) if use_mem else 0.98  # type: ignore[union-attr, operator]
+
     if hips_visible and hip_l is not None and hip_r is not None:
         hip_mid_2d = 0.5 * (hip_l[:2] + hip_r[:2])
         spine_2d = hip_mid_2d - sh_mid_2d
         torso_h_raw = float(np.linalg.norm(spine_2d))
         hip_dist_raw = float(np.linalg.norm(hip_r[:2] - hip_l[:2])) / max(0.74, math.cos(yaw_rad))
-        if torso_h_raw < sh_dist_true * 0.98:
+        if torso_h_raw < sh_dist_true * short_torso_thr:
             # Khi hông bị MediaPipe đoán non sát cạnh dưới khung cận cảnh -> ngoại suy theo độ rộng vai
             hips_estimated = True
             u_down = u_down_perp
-            torso_h_raw = sh_dist_true * 1.44
-            hip_dist_raw = sh_dist_true * 0.86
+            torso_h_raw = est_torso
+            hip_dist_raw = est_hip
         else:
             u_down = _normalize(np.array([spine_2d[0], spine_2d[1], 0.0], dtype=np.float32), u_down_perp)
+            if memory is not None and abs(yaw_rad) < math.radians(20.0):
+                memory.observe(torso_h_raw / sh_dist_true, hip_dist_raw / sh_dist_true)
     else:
         # Cận cảnh webcam: dùng độ rộng vai thật và trục sống lưng vuông góc vai
         u_down = u_down_perp
-        torso_h_raw = sh_dist_true * 1.44
-        hip_dist_raw = sh_dist_true * 0.86
+        torso_h_raw = est_torso
+        hip_dist_raw = est_hip
 
     # Trực chuẩn hóa u_fwd hướng về phía camera (+Z)
     u_fwd = _normalize(np.cross(u_right, u_down), np.array([0.0, 0.0, 1.0]))
@@ -567,6 +621,17 @@ def estimate_body_rig_3d(
     l_wr_key = "right_wrist" if swapped else "left_wrist"
     r_wr_key = "left_wrist" if swapped else "right_wrist"
 
+    # Độ sâu tay: V1 lấy z tuyệt đối (gốc ở hông) x0.20; V2 lấy z so với vai theo đúng thang MediaPipe
+    z_ref = 0.0
+    if arm_depth_relative:
+        zs = [float(pose.landmarks_3d[k][2]) for k in ("left_shoulder", "right_shoulder") if k in pose.landmarks_3d]
+        z_ref = float(np.mean(zs)) if zs else 0.0
+    el_clip = body_w * (0.35 if not arm_depth_relative else 0.90)
+    wr_clip = body_w * (0.40 if not arm_depth_relative else 0.90)
+
+    def _arm_z(z_mp: float, clip: float) -> float:
+        return float(np.clip(-(z_mp - z_ref) * arm_depth_scale, -clip, clip))
+
     def _build_arm_bones(side: float, el_key: str, wr_key: str) -> tuple[np.ndarray, np.ndarray]:
         rest_sh = np.array([side * 0.42, 0.23, 0.0], dtype=np.float32)
         rest_dir = _normalize(np.array([side * 0.42, 0.91, 0.0], dtype=np.float32), np.array([0.0, 1.0, 0.0]))
@@ -594,7 +659,7 @@ def estimate_body_rig_3d(
 
         # Trục cánh tay trên thực tế (kẹp z nhẹ để tránh cánh tay bị co dẹt khi giơ về phía cam)
         if el_pt is not None:
-            el_world = np.array([el_pt[0], el_pt[1], float(np.clip(-el_pt[2] * 0.20, -body_w * 0.35, body_w * 0.35))], dtype=np.float32) + shift
+            el_world = np.array([el_pt[0], el_pt[1], _arm_z(float(el_pt[2]), el_clip)], dtype=np.float32) + shift
             upper_vec = el_world - sh_world
             upper_len = float(np.linalg.norm(upper_vec))
             if upper_len < body_w * 0.22:
@@ -627,7 +692,7 @@ def estimate_body_rig_3d(
         # Cẳng tay (từ khuỷu tay -> cổ tay cho áo tay dài)
         rest_elbow = rest_sh + rest_dir * 0.45
         if wr_pt is not None:
-            wr_world = np.array([wr_pt[0], wr_pt[1], float(np.clip(-wr_pt[2] * 0.20, -body_w * 0.40, body_w * 0.40))], dtype=np.float32) + shift
+            wr_world = np.array([wr_pt[0], wr_pt[1], _arm_z(float(wr_pt[2]), wr_clip)], dtype=np.float32) + shift
             lower_vec = wr_world - el_world
             lower_len = float(np.linalg.norm(lower_vec))
             if lower_len < body_w * 0.20:
@@ -666,6 +731,16 @@ def estimate_body_rig_3d(
         if head_dist > body_w * 0.25:
             neck_height = min(cloth_h * 0.44, head_dist * 0.72)
 
+    # Niềm tin của rig về mốc cơ thể (không gồm độ lệch áo cố ý: thanh trượt và bù yaw)
+    a_sh_l = sh_mid - u_right * (0.5 * sh_dist_true)
+    a_sh_r = sh_mid + u_right * (0.5 * sh_dist_true)
+    a_hip = sh_mid + u_down * torso_h_raw
+    anchors = {
+        "sh_l": (float(a_sh_l[0]), float(a_sh_l[1])),
+        "sh_r": (float(a_sh_r[0]), float(a_sh_r[1])),
+        "hip_c": (float(a_hip[0]), float(a_hip[1])),
+    }
+
     return BodyRig3D(
         bone_matrices=bone_mats,
         neck_center_3d=neck_center,
@@ -679,6 +754,8 @@ def estimate_body_rig_3d(
         hips_estimated=hips_estimated,
         neck_axis_right=u_right,
         neck_axis_fwd=u_fwd,
+        anchors=anchors,
+        shoulder_width_px=float(sh_dist_true),
     )
 
 

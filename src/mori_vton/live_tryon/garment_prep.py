@@ -159,6 +159,57 @@ def _central_run_bounds(mask_row: np.ndarray, center_x: int) -> tuple[int, int] 
     return int(best[0]), int(best[-1])
 
 
+def _row_runs(mask_row: np.ndarray) -> list[tuple[int, int]]:
+    fg = np.where(mask_row > 127)[0]
+    if len(fg) == 0:
+        return []
+    splits = np.where(np.diff(fg) > 1)[0] + 1
+    return [(int(r[0]), int(r[-1])) for r in np.split(fg, splits)]
+
+
+def _is_sleeveless_full_span(mask: np.ndarray, category: str) -> bool:
+    """A flat-lay whose torso fills the crop width is sleeveless when it only reaches full width
+    below the armhole (tank top), not right under the shoulder seam (sleeves sewn on the shoulder)."""
+    ys = np.where(mask.max(axis=1) > 127)[0]
+    if len(ys) < 16:
+        return False
+    top, bottom = int(ys[0]), int(ys[-1])
+    height = bottom - top + 1
+    widths = []
+    for y in range(top, bottom + 1):
+        xs = np.where(mask[y] > 127)[0]
+        widths.append(float(xs[-1] - xs[0] + 1) if len(xs) else 0.0)
+    widths_a = np.asarray(widths)
+    mid = widths_a[int(0.40 * height) : max(int(0.40 * height) + 1, int(0.60 * height))]
+    full_w = float(np.median(mid)) if len(mid) else float(widths_a.max())
+    reach = np.where(widths_a >= 0.95 * full_w)[0]
+    if len(reach) == 0:
+        return False
+    depth_thr = 0.13 if category == "one-pieces" else 0.18
+    return (float(reach[0]) / height) > depth_thr
+
+
+def _separated_sleeve_bottoms(mask: np.ndarray, center_x: int, y0: int, y1: int) -> tuple[float, float] | None:
+    """Lowest row of a sleeve run separated from the torso run, per side; None if sleeves touch the body."""
+    h = mask.shape[0]
+    bottoms = [-1.0, -1.0]
+    for y in range(max(0, y0), min(h, y1)):
+        runs = _row_runs(mask[y])
+        if len(runs) < 2:
+            continue
+        central = next((r for r in runs if r[0] <= center_x <= r[1]), None)
+        if central is None:
+            central = min(runs, key=lambda r: min(abs(r[0] - center_x), abs(r[1] - center_x)))
+        for r in runs:
+            if r == central:
+                continue
+            side = 0 if r[1] < central[0] else 1
+            bottoms[side] = float(y)
+    if bottoms[0] < 0 or bottoms[1] < 0:
+        return None
+    return bottoms[0], bottoms[1]
+
+
 def _top_fg_y(mask: np.ndarray, x: int, default_y: float) -> float:
     h, w = mask.shape
     cx = max(0, min(w - 1, int(round(x))))
@@ -195,8 +246,10 @@ def _build_top_mesh(
     else:
         tx_l, tx_r = w * 0.22, w * 0.78
 
-    # Nếu ống tay dính sát thân (không có khe hở), kẹp tỉ lệ thân hợp lý
-    if (tx_r - tx_l) > w * 0.88:
+    # Nếu ống tay dính sát thân (không có khe hở), kẹp tỉ lệ thân hợp lý.
+    # Áo không tay (ba lỗ) trải phẳng cũng phủ kín bề ngang ảnh nhưng chỉ đạt bề rộng tối đa dưới vòng
+    # nách; V1 kẹp cả trường hợp này nên coi phần thân hai bên là "tay áo dài" (lỗi LiveBench phát hiện).
+    if (tx_r - tx_l) > w * 0.88 and not _is_sleeveless_full_span(mask, category):
         tx_l = max(tx_l, w * 0.16)
         tx_r = min(tx_r, w * 0.84)
 
@@ -307,6 +360,11 @@ def _build_top_mesh(
         upper_area = max(1, int(left_upper.sum()) + int(right_upper.sum()))
         lower_area = int(left_lower.sum()) + int(right_lower.sum())
         sleeve_type = "long" if (lower_area / float(upper_area)) >= 0.25 else "short"
+        # Khi tay áo tách khỏi thân (có khe nền), đo trực tiếp điểm thấp nhất của ống tay so với eo:
+        # đúng cho cả đầm dài (V1 đo theo 58% chiều cao cả đầm nên nhận nhầm tay dài thành tay ngắn).
+        sep = _separated_sleeve_bottoms(mask, int(round(tx_c)), int(round(armpit_y)), int(round(hem_y)))
+        if sep is not None:
+            sleeve_type = "long" if min(sep) >= waist_y - 0.04 * h else "short"
 
         if sleeve_type == "long":
             ly_all, lx_all = np.where(mask[:, :lower_l_lim] > 127)
