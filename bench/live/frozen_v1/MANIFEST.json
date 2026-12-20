@@ -1,0 +1,49 @@
+{
+  "commit": "479b5cff72ac94b708274e5cb08c3ac8df821540",
+  "verbatim": {
+    "live_tryon/__init__.py": {
+      "source": "src/mori_vton/live_tryon/__init__.py",
+      "git_blob": "981c4ca48d6c72f150464ada10f5290bf65cdbfa"
+    },
+    "live_tryon/camera_worker.py": {
+      "source": "src/mori_vton/live_tryon/camera_worker.py",
+      "git_blob": "749f49c21d3f1552dc021c81bb80a1cce5ab4f68"
+    },
+    "live_tryon/garment_mesh.py": {
+      "source": "src/mori_vton/live_tryon/garment_mesh.py",
+      "git_blob": "a2287f83f6658696ce72e28f6f167b01c06da807"
+    },
+    "live_tryon/garment_prep.py": {
+      "source": "src/mori_vton/live_tryon/garment_prep.py",
+      "git_blob": "d37a23661162c3d9a4740e34d5dfa0c10699871c"
+    },
+    "live_tryon/gl_renderer.py": {
+      "source": "src/mori_vton/live_tryon/gl_renderer.py",
+      "git_blob": "a58c4f3dc2db6abe4a74f52eb334fa55f3a25fcb"
+    },
+    "live_tryon/pose_tracker.py": {
+      "source": "src/mori_vton/live_tryon/pose_tracker.py",
+      "git_blob": "100696b13a9c6f79af9ede86afe940f94e22cff2"
+    },
+    "live_tryon/smoothing.py": {
+      "source": "src/mori_vton/live_tryon/smoothing.py",
+      "git_blob": "bb601df12354e3975831a161238b02c7e2707f73"
+    },
+    "live_tryon/uv_mapper.py": {
+      "source": "src/mori_vton/live_tryon/uv_mapper.py",
+      "git_blob": "1600a470b98c915de8f304526c4d645010ea70cf"
+    },
+    "live_tryon/warper.py": {
+      "source": "src/mori_vton/live_tryon/warper.py",
+      "git_blob": "298c3b9953db9da14c2a522333b5872306426be8"
+    },
+    "image_io.py": {
+      "source": "src/mori_vton/image_io.py",
+      "git_blob": "2aa95cfe7afeb4bd21d30b16bf6d4c2eef6f70aa"
+    }
+  },
+  "shims": [
+    "__init__.py",
+    "demo_engine.py"
+  ]
+}
